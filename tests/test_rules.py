@@ -116,6 +116,8 @@ class TestRules(unittest.TestCase):
         by_file = {f["file"]: f for f in pos_findings if f["rule"] == "crypto-libs"}
         self.assertEqual(by_file["Cargo.toml"]["lines"], [2, 3, 4, 5, 6, 7])
         self.assertEqual(by_file["package.json"]["lines"], [3, 4, 5, 6])
+        self.assertEqual(by_file["Podfile"]["lines"], [4, 5])
+        self.assertEqual(by_file["Package.swift"]["lines"], [7])
 
         crypto_rx = next(rx for rid, _, _, rx, _, _ in scan_repo.COMPILED if rid == "crypto-libs")
         for line in ('ring = "0.17"', 'p256 = "0.13"', 'p384 = "0.13"', 'ed25519-dalek = "2.1"',
@@ -131,6 +133,28 @@ class TestRules(unittest.TestCase):
         t0 = time.monotonic()
         crypto_rx.search(long_line)
         self.assertLess(time.monotonic() - t0, 0.2)
+
+    def test_package_json_inline_deps_and_brace_in_string(self):
+        import tempfile
+        cases = {
+            "inline": '{"dependencies": {"elliptic": "^6.5.4", "tweetnacl": "^1.0.3"}}',
+            "inline_section": '{\n  "dependencies": { "elliptic": "^6.5.4" }\n}',
+            "brace_in_string": (
+                '{\n  "dependencies": {\n    "a": "{",\n'
+                '    "elliptic": "^6.5.4"\n  },\n'
+                '  "scripts": { "tweetnacl": "echo hi" }\n}'
+            ),
+        }
+        for name, content in cases.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                findings, _ = scan_repo.scan(tmp, [])
+                got = [f for f in findings if f["rule"] == "crypto-libs"]
+                self.assertTrue(got, f"{name}: inline elliptic missed; got {findings}")
+                if name == "brace_in_string":
+                    # "scripts" entry must not leak in as a dependency finding.
+                    self.assertEqual(got[0]["lines"], [4])
 
     def test_kex_ecdh_matches_rust_x25519_dalek(self):
         pos_findings, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "kex-ecdh", "pos"), [])
@@ -249,6 +273,20 @@ class TestRules(unittest.TestCase):
             tpl_findings, _ = scan_repo.scan(tmp, [])
             self.assertIn("tls-groups", [f["rule"] for f in tpl_findings if f["file"] == "_tls.tpl"])
 
+    def test_tls_groups_matches_nginx_ssl_dhparam(self):
+        pos_findings, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-groups", "pos"), [])
+        dh = next(f for f in pos_findings if f["rule"] == "tls-groups" and f["file"] == "nginx_dhparam.conf")
+        self.assertEqual((dh["severity"], dh["confidence"], dh["lines"]), ("HIGH", "high", [3]))
+        neg_findings, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-groups", "neg"), [])
+        self.assertNotIn("nginx_dhparam.conf", [f["file"] for f in neg_findings if f["rule"] == "tls-groups"])
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "nginx.conf"), "w", encoding="utf-8") as fh:
+                fh.write("# ssl_dhparam /etc/nginx/dhparam.pem;\n")
+            commented, _ = scan_repo.scan(tmp, [])
+            dh = next(f for f in commented if f["rule"] == "tls-groups")
+            self.assertEqual((dh["severity"], dh["confidence"]), ("INFO", "low"))
+
     def test_pqc_present_2026_tokens(self):
         pos_findings, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "pqc-present", "pos"), [])
         pq_2026 = next(f for f in pos_findings if f["rule"] == "pqc-present" and f["file"] == "pq_2026.go")
@@ -268,6 +306,126 @@ class TestRules(unittest.TestCase):
 
         neg_findings, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "backup-upload", "neg"), [])
         self.assertNotIn("backup-upload", [f["rule"] for f in neg_findings])
+
+    def test_ios_and_rn_rules_and_tls_pinning(self):
+        import tempfile
+        for rid, fname in (
+            ("kex-ecdh", "KeyAgree.swift"),
+            ("rsa-encrypt", "SecKeyEnc.swift"),
+            ("ecc-keygen", "KeyGen.swift"),
+            ("pqc-present", "PostQuantum.swift"),
+        ):
+            pos_findings, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, rid, "pos"), [])
+            self.assertTrue(
+                any(f["rule"] == rid and f["file"] == fname for f in pos_findings),
+                f"{fname} did not trigger {rid}; got {pos_findings}",
+            )
+
+        pin_pos, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-pinning", "pos"), [])
+        by_file = {f["file"]: f for f in pin_pos if f["rule"] == "tls-pinning"}
+        self.assertEqual(by_file["api.ts"]["severity"], "INFO")
+        self.assertEqual(by_file["AppDelegate.swift"]["severity"], "INFO")
+        pin_neg, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-pinning", "neg"), [])
+        self.assertNotIn("tls-pinning", [f["rule"] for f in pin_neg])
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "package.json"), "w", encoding="utf-8") as fh:
+                fh.write('{\n  "dependencies": {\n    "react-native-keychain": "^9.0.0",\n    "expo-secure-store": "~14.0.0"\n  }\n}\n')
+            with open(os.path.join(td, "Podfile"), "w", encoding="utf-8") as fh:
+                fh.write("target 'App' do\n  pod 'TrustKit', '~> 3.0'\nend\n")
+            findings, _ = scan_repo.scan(td, [])
+            lib_files = {f["file"]: f["lines"] for f in findings if f["rule"] == "crypto-libs"}
+            self.assertEqual(lib_files["package.json"], [3, 4])
+            self.assertEqual(lib_files["Podfile"], [2])
+
+    def test_android_tls_and_pinning_rules(self):
+        pin_pos, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-pinning", "pos"), [])
+        by_file = {f["file"]: f for f in pin_pos if f["rule"] == "tls-pinning"}
+        self.assertEqual(by_file["OkHttpPin.kt"]["severity"], "INFO")
+        self.assertEqual(by_file["network_security_config.xml"]["severity"], "INFO")
+        self.assertEqual(by_file["network_security_config.xml"]["lines"], [5])
+
+        proto_pos, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-protocols", "pos"), [])
+        self.assertTrue(
+            any(f["rule"] == "tls-protocols" and f["file"] == "OkHttpLegacy.kt" and f["severity"] == "HIGH"
+                for f in proto_pos),
+            proto_pos,
+        )
+        proto_neg, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-protocols", "neg"), [])
+        self.assertFalse(
+            any(f["rule"] == "tls-protocols" and f["file"] == "OkHttpModern.kt" for f in proto_neg),
+            proto_neg,
+        )
+
+    def test_traefik_schema_and_crd_false_positives(self):
+        import tempfile
+        self.assertEqual(scan_repo.classify_path("traefik/values.schema.json"), "docs")
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "values.schema.json"), "w", encoding="utf-8") as fh:
+                fh.write('{\n  "properties": {\n    "curvePreferences": { "type": "array" }\n  }\n}\n')
+            findings, _ = scan_repo.scan(td, [])
+            schema_hits = [f for f in findings if f["file"] == "values.schema.json"]
+            self.assertTrue(schema_hits)
+            self.assertTrue(all(f["severity"] == "INFO" and f["confidence"] == "low" for f in schema_hits))
+        proto_neg, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-protocols", "neg"), [])
+        self.assertFalse(
+            any(f["rule"] == "tls-protocols" and f["file"] == "traefik_schema_prose.yaml" for f in proto_neg),
+            proto_neg,
+        )
+        proto_pos, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-protocols", "pos"), [])
+        self.assertTrue(
+            any(f["rule"] == "tls-protocols" and f["file"] == "traefik_min_tls12.yaml" and f["severity"] == "HIGH"
+                for f in proto_pos),
+            proto_pos,
+        )
+
+    def test_python_manifests_and_tls13_disable_flags(self):
+        lib_pos, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "crypto-libs", "pos"), [])
+        lib_files = {f["file"] for f in lib_pos if f["rule"] == "crypto-libs"}
+        self.assertIn("requirements.in", lib_files)
+        self.assertIn("packages.config", lib_files)
+
+        lib_neg, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "crypto-libs", "neg"), [])
+        self.assertNotIn("crypto-libs", [f["rule"] for f in lib_neg])
+
+        proto_pos, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-protocols", "pos"), [])
+        high_files = {f["file"] for f in proto_pos if f["rule"] == "tls-protocols" and f["severity"] == "HIGH"}
+        for expected in ("disable_tls13.py", "disable_tls13.c", "haproxy_no_tlsv13.cfg", "native_tls12.rs"):
+            self.assertIn(expected, high_files, f"missing HIGH tls-protocols for {expected}")
+
+        proto_neg, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-protocols", "neg"), [])
+        self.assertFalse(
+            any(f["rule"] == "tls-protocols" and f["file"] == "native_tls13.rs" for f in proto_neg),
+            proto_neg,
+        )
+
+    def test_kmp_manifests_and_mobile_pinning_delegates(self):
+        lib_pos, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "crypto-libs", "pos"), [])
+        lib_files = {f["file"] for f in lib_pos if f["rule"] == "crypto-libs"}
+        self.assertIn("libs.versions.toml", lib_files)
+
+        pin_pos, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-pinning", "pos"), [])
+        pin_files = {f["file"] for f in pin_pos if f["rule"] == "tls-pinning"}
+        self.assertIn("trust_anchors.xml", pin_files)
+        self.assertIn("PinDelegate.swift", pin_files)
+
+        pin_neg, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "tls-pinning", "neg"), [])
+        self.assertNotIn("tls-pinning", [f["rule"] for f in pin_neg])
+
+    def test_go_algo_display_maps_and_cli_usage_suppressed(self):
+        import tempfile
+        kex_neg, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "kex-ecdh", "neg"), [])
+        self.assertFalse(any(f["rule"] == "kex-ecdh" and f["file"] == "go_display_map.go" for f in kex_neg))
+
+        sign_neg, _ = scan_repo.scan(os.path.join(FIXTURES_DIR, "rsa-sign", "neg"), [])
+        self.assertFalse(any(f["rule"] == "rsa-sign" and f["file"] == "go_display_map.go" for f in sign_neg))
+
+        # Positive control: real protocol constants / calls are still detected.
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "x25519.go"), "w", encoding="utf-8") as fh:
+                fh.write('package p\nconst x25519Label = "age-encryption.org/v1/X25519"\n')
+            pos, _ = scan_repo.scan(td, [])
+            self.assertTrue(any(f["rule"] == "kex-ecdh" and f["severity"] == "HIGH" for f in pos), pos)
 
 
 if __name__ == "__main__":

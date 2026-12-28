@@ -1,6 +1,24 @@
 # Changelog
 
 ## Unreleased
+- **Scanner & AST correctness (`scan_repo.py`, `ast_python.py`)**:
+  - Fix `#329`: remove `ecc-keygen` from `PQ_SUPPRESS`, strip comments (including `;#...`) before PQ suppression checks, stop nearby line windows at `{`/`}` block boundaries, and skip window lookaround for `;`-terminated single-line directives.
+  - Fix `#332`: catch `(SyntaxError, RecursionError, ValueError, MemoryError)` in `ast_python.analyze_python()`, scope import aliases per function/class/lambda, upgrade `low` comment hits when an AST hit resolves to `high`/`medium`, and avoid re-adding `tls-protocols` on lines containing non-disabled `TLSv1_3`.
+  - Distinguish `backup-upload` note text when an encryption cue is detected vs absent on the line (no schema or rule-ID change).
+  - Harden `#330` (explicit error if scan root cannot be mapped from `git rev-parse --show-toplevel`) and `#331` (hash all sorted redacted hit snippets for baseline fingerprints).
+- **Docs alignment (`README.md`, `RELEASE_NOTES.md`)**:
+  - Label `B_7c` as a prior version alongside `-24.3%` vs rules-only and recall figures; warn `v1.0.0` users not to gate merges on `--baseline`/`--diff` until `v1.0.1`; sync live-tested agent status and test counts in `RELEASE_NOTES.md`.
+
+## v1.0.0 (2026-12-26)
+- **Chat recall & release readiness (`SKILL.md`, `scan_repo.py`)**:
+  - Require `V1-chat` summaries to preserve every distinct confirmed category from `pqc-report-full.md` (grouping related files on one line instead of dropping categories), and explicitly call out signing/cosigning keys (`cosign`, `witness`) in Helm values and CI workflows.
+  - Extend `codesign` to detect `witness run ... --signer-*` invocations (with positive and negative fixtures).
+- **Mobile & React Native support**:
+  - Add `Podfile` and `Package.swift` to `MANIFESTS` (`#321`), `references/lang/mobile.md` (`#323`, trimmed `-43%` in `#328`), iOS/RN crypto rules + `tls-pinning` (`#325`), and Android `OkHttp` / `network_security_config.xml` rules (`#327`).
+- **CI, performance & version alignment**:
+  - Preserve brand-new rule fixture dirs in `pr-guards` and report real unittest failure headers in `tools/check.py` (`#326`).
+  - Trim `SKILL.md` overhead (`#324`) and fix `check_report.py` negated/redacted handling (`#322`).
+  - Bump `SKILL_VERSION` / `cbom.py` / `graph.py` / `SKILL.md` to `1.0.0` (note: Stage 4 fresh-repo blind benchmark re-run is pending and noted honestly in `RELEASE_NOTES.md`).
 
 ## v0.1.0-beta.6 (2026-12-24)
 - **Performance & precision (`scan_repo.py`)**:
