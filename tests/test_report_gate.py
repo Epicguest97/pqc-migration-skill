@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import sys
 import unittest
@@ -12,6 +14,17 @@ import check_report  # noqa: E402
 
 
 class TestCheckReport(unittest.TestCase):
+    def test_help_prints_usage_and_exits_successfully(self):
+        for args in (["--help"], ["-h"], ["--full", "--help"]):
+            with self.subTest(args=args):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(check_report.main(args), 0)
+                self.assertIn("usage:", stdout.getvalue())
+                self.assertIn("--full", stdout.getvalue())
+                self.assertIn("<report.md>", stdout.getvalue())
+                self.assertEqual(stderr.getvalue(), "")
+
     def test_good_and_bad_report_fixtures(self):
         good_path = os.path.join(ROOT, "tests", "fixtures", "reports", "good.md")
         bad_path = os.path.join(ROOT, "tests", "fixtures", "reports", "bad.md")
@@ -120,10 +133,48 @@ class TestCheckReport(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertTrue(check_report.validate_full_report(bad), f"expected failure for {bad!r}")
-        for ok in ('TOKEN="[REDACTED]"', "TOKEN='[REDACTED]'"):
+        for ok in ('TOKEN="[REDACTED]"', "TOKEN='[REDACTED]'", "password := [REDACTED]", 'token := jwt.NewWithClaims(jwt.GetSigningMethod("RS256"), claims)'):
             with self.subTest(ok=ok):
                 joined = "\n".join(check_report.validate_full_report(ok))
                 self.assertNotIn("credential assignment", joined)
+
+    def test_secret_and_keygen_p1_regressions(self):
+        for bad in (
+            '{"api_key": "sk_live_987654321"}',
+            '{"password": "my_real_password"}',
+            'password := "supersecret123"',
+            'pass="[REDACTED] secret phrase"',
+            "[ -e key.pem ] && openssl genrsa -out key.pem 2048",
+            "[ -e /etc/hosts ] ; openssl genrsa -out key.pem 2048",
+            "[ -e /etc/hosts ] || openssl genrsa -out key.pem 2048",
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(check_report.validate_full_report(bad), f"expected failure for {bad!r}")
+
+        for ok in (
+            "ssh-keygen -f key.pub -l",
+            "ssh-keygen -lf key.pub",
+            "[ ! -e key.pem ] && openssl genrsa -out key.pem 2048",
+            "[ -e key.pem ] || openssl genrsa -out key.pem 2048",
+        ):
+            with self.subTest(ok=ok):
+                joined = "\n".join(check_report.validate_full_report(ok))
+                self.assertNotIn("unsafe non-idempotent key-gen", joined)
+
+        singular_chat = (
+            "VERDICT\n1 finding in `pqc-report-full.md`.\n"
+            "DO NOW\n- a\nPLAN LATER\n- b\nKEEP FLEXIBLE\n- c\n"
+            "SKIPPED\n- d\nVERIFY\n- e\nNOT CHECKED\n- f\n"
+        )
+        self.assertEqual(check_report.validate_report(singular_chat), [])
+
+        body_line_chat = (
+            "VERDICT\nSKIPPED items are listed below.\n"
+            "DO NOW\n- a\nPLAN LATER\n- b\nKEEP FLEXIBLE\n- c\n"
+            "SKIPPED\n- d\nVERIFY\n- e\nNOT CHECKED\n- f\n"
+            "1 finding in `pqc-report-full.md`.\n"
+        )
+        self.assertEqual(check_report.validate_report(body_line_chat), [])
 
 
 if __name__ == "__main__":
